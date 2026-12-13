@@ -126,7 +126,7 @@
     </div>
   </div>
 </div>
-<video id="v" autoplay muted playsinline x-webkit-airplay="allow"></video>
+<video id="v" muted playsinline x-webkit-airplay="allow"></video>
 
 <script>
   var v = document.getElementById("v");
@@ -140,6 +140,8 @@
   var primary = document.getElementById("primary");
   var secondary = document.getElementById("secondary");
   var loadedURL = null;
+  var castSeen = null;
+  var wantPaused = false;
   var retried = false;      // known WebKit flake: first load may fail once
   var airplayAvailable = false;
   var onTV = false;
@@ -195,11 +197,22 @@
   }
 
   function render(s) {
+    wantPaused = !!(s.sync && s.sync.paused);
     casting = s.phase === "starting" || s.phase === "ready" || s.phase === "packaged";
-    if (!casting && loadedURL) {
+    if (!casting && v.src) {
       // main.js tore the cast down (helper died, file changed, TV ended):
       // drop the stream locally too, or the element keeps AirPlaying a corpse.
       teardownLocal();
+    }
+    if (s.cast !== castSeen) {
+      castSeen = s.cast;
+      localErr = "";
+      if (casting && loadedURL) {
+        // A new playlist item is taking over. Keep the element (and its
+        // AirPlay route), but forget state belonging to the old stream.
+        loadedURL = null; retried = false;
+        appliedSeq = 0; ended = false; initialSeekPending = false;
+      }
     }
     applySync(s.sync);
     present(s);
@@ -211,7 +224,8 @@
       // would otherwise never let it through, autoplaying over a paused mpv.
       appliedSeq = -1; ended = false; initialSeekPending = true;
       v.src = s.url;
-      v.play().catch(function () {});
+      if (wantPaused) v.pause();
+      else v.play().catch(function () {});
     }
   }
 
@@ -290,7 +304,8 @@
     if (!retried) {                        // retry exactly once (docs/prototype.md)
       retried = true;
       v.src = loadedURL;
-      v.play().catch(function () {});
+      if (wantPaused) v.pause();
+      else v.play().catch(function () {});
     } else {
       var code = v.error ? v.error.code : null;
       localErr = "Stream failed to load (media error " + (code === null ? "?" : code) + ").";
@@ -340,6 +355,7 @@
     iina.postMessage("getState", {});
     if (casting && loadedURL) {
       iina.postMessage("tvState", {
+        cast: castSeen,
         appliedSeq: appliedSeq,
         pos: v.currentTime || 0,
         paused: v.paused,

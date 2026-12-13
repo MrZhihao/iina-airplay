@@ -29,17 +29,18 @@ function loadPage() {
   });
   const posted = [];
   const handlers = {};
+  let poll;
   const context = {
     document: { getElementById: el },
     iina: {
       postMessage: (name, data) => posted.push([name, data]),
       onMessage: (name, cb) => { handlers[name] = cb; },
     },
-    setInterval: () => 0,
+    setInterval: (fn) => { poll = fn; return 0; },
   };
   vm.runInNewContext(script, context);
   return {
-    video, posted, els,
+    video, posted, els, poll,
     state: (s) => handlers.state(Object.assign(
       { pct: 0, msg: null, duration: 100, sync: null, subs: { label: "", warn: false } }, s)),
     fire: (name, ev) => listeners[name](ev || {}),
@@ -54,6 +55,44 @@ function failTwice(p) {
   p.fire("error");
   p.fire("error");
 }
+
+test("a handoff keeps the wireless element but stops sending the old time and ended flag", () => {
+  const p = loadPage();
+  p.state({ phase: "ready", cast: 1, url: URL_ });
+  p.video.webkitCurrentPlaybackTargetIsWireless = true;
+  p.fire("webkitcurrentplaybacktargetiswirelesschanged");
+  p.fire("ended"); p.poll();
+  assert.equal(p.posted.at(-1)[1].cast, 1);
+  p.state({ phase: "starting", cast: 2 });
+  assert.equal(p.video.src, URL_);
+  assert.equal(p.video.muted, false);
+  p.poll();
+  assert.equal(p.posted.at(-1)[0], "getState");
+  p.state({ phase: "ready", cast: 2, url: URL_ }); // even if the port is reused
+  p.poll();
+  const tv = p.posted.at(-1)[1];
+  assert.equal(tv.cast, 2);
+  assert.equal(tv.ended, false);
+  assert.equal(tv.wireless, true);
+  assert.equal(p.els.headline.textContent, "Playing on TV");
+});
+
+test("a failed handoff clears the retained video and old media error", () => {
+  const p = loadPage();
+  p.state({ phase: "ready", cast: 1, url: URL_ }); failTwice(p);
+  p.state({ phase: "starting", cast: 2 });
+  assert.equal(p.els.headline.textContent, "Packaging");
+  p.state({ phase: "error", cast: 2, msg: "cannot serve" });
+  assert.equal(p.video.src, "");
+  assert.equal(p.els.sub.textContent, "cannot serve");
+});
+
+test("a paused playlist jump does not autoplay the next video", () => {
+  const p = loadPage();
+  p.state({ phase: "ready", cast: 1, url: URL_ });
+  p.state({ phase: "ready", cast: 2, url: URL_ + "?next", sync: { seq: 0, paused: true } });
+  assert.equal(p.video.paused, true);
+});
 
 test("a page-side media error shows Couldn't cast with Try again", () => {
   const p = loadPage();

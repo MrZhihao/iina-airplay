@@ -348,10 +348,27 @@ if (typeof iina !== "undefined") {
   // whatever cast (or idle state) came after it.
   var castGen = 0;
 
-  // Active muted mirror (spec 2026-08-30), or null when not casting. Event
-  // callbacks may ONLY swap this object via the pure mirrorOn* functions;
-  // everything that touches mpv runs in onMessage/menu context.
+  // Active muted mirror (spec 2026-08-30), or null when not casting.
   var mirror = null;
+
+  // Only entries present when the user chose to cast can follow the first
+  // file. mpv keeps IDs across reordering but gives a reopened file a new ID.
+  var castQueue = new Map();
+  var castingId = null;
+  function queued(entry) {
+    return !!entry && castQueue.has(entry.id) &&
+           castQueue.get(entry.id) === normalizeSource(entry.filename);
+  }
+
+  function waitingForNext() {
+    if (castingId === null) return false;
+    var list = mpv.getNative("playlist") || [];
+    var playing = list.find(function (e) { return e.playing; });
+    // mpv may already have switched entries before IINA posts file-loaded.
+    if (playing && playing.id !== castingId) return queued(playing);
+    var i = list.findIndex(function (e) { return e.id === castingId; });
+    return i >= 0 && queued(list[i + 1]) && !mpv.getFlag("eof-reached");
+  }
 
   // IINA destroys the mpv core while quitting and leaves the plugin API's
   // handle nil, but the sidebar page keeps polling "getState" through the
@@ -368,8 +385,12 @@ if (typeof iina !== "undefined") {
   // restore that came due meanwhile is deferred to that point.
   var playerGone = false;
   var pendingMute = null; // savedMute owed to mpv once it is live again
+  var skippedMute = false;
   var lastSeen = { duration: 0, subs: subtitleLabel(null) };
-  event.on("iina.window-will-close", function () { playerGone = true; });
+  event.on("iina.window-will-close", function () {
+    playerGone = true;
+    if (mirror !== null) stopCast();
+  });
 
   // Every post to the page goes through this so the page always sees the live
   // sync block alongside the pipeline state.
@@ -388,6 +409,7 @@ if (typeof iina !== "undefined") {
     }
     return {
       phase: state.phase, url: state.url, pct: state.pct, msg: state.msg,
+      cast: castGen,
       diag: state.diag || null,
       duration: lastSeen.duration,
       subs: lastSeen.subs,
@@ -398,10 +420,18 @@ if (typeof iina !== "undefined") {
     };
   }
 
+  function restoreMute(savedMute) {
+    mpv.set("mute", savedMute);
+    if (skippedMute) mpv.command("change-list", ["watch-later-options", "append", "mute"]);
+    skippedMute = false;
+  }
+
   function endMirror() {
     if (mirror === null) return;
     if (playerGone) pendingMute = mirror.savedMute; // restored on file-loaded
-    else mpv.set("mute", mirror.savedMute);
+    else restoreMute(mirror.savedMute);
+    castQueue.clear();
+    castingId = null;
     mirror = null;
   }
 
@@ -420,16 +450,21 @@ if (typeof iina !== "undefined") {
     if (mirror === null || playerGone) return;
     mirror = mirrorOnMpvSeek(mirror, mpv.getNumber("time-pos") || 0, Date.now());
   });
-  // A new file invalidates the whole cast: the stream on the TV is the old
-  // file. file-loaded is an app event (main thread), so stopCast is safe here.
+  // Let the next serve take over the old helper. An explicit asynchronous
+  // stop between episodes could instead kill the new helper.
   event.on("iina.file-loaded", function () {
     playerGone = false; // a file only loads into a live mpv core
     if (pendingMute !== null) {
-      mpv.set("mute", pendingMute); // a cast ended while the window was closed
+      restoreMute(pendingMute);
       pendingMute = null;
     }
-    if (mirror === null) return;
-    stopCast();
+    startCast(true);
+    if (mirror !== null && state.phase === "error") {
+      // Validation failed before a new helper could take over.
+      var failure = state;
+      stopCast();
+      state = failure;
+    }
   });
 
   // Resolve our own install dir: @data is <plugins>/.data/<identifier>; the
@@ -471,14 +506,20 @@ if (typeof iina !== "undefined") {
     try { file.write("@data/bindir.txt", ""); } catch (e) {}
   }
 
-  function startCast() {
+  function startCast(handoff) {
     if (playerGone) return; // every line below reads mpv
     reapMirror(); // a helper-initiated teardown may have left a stale mirror
                   // un-reaped (only the getState poll normally does that); a
                   // restart must not let newMirror() capture that stale
                   // savedMute instead of the user's real pre-cast value.
-    if (state.phase === "starting" || state.phase === "ready" || state.phase === "packaged") return;
+    if (handoff ? mirror === null : mirror !== null) return;
     var src = normalizeSource(mpv.getString("path"));
+    var list = mpv.getNative("playlist") || [];
+    var playing = list.find(function (e) { return e.playing; });
+    if (handoff && (!queued(playing) || castQueue.get(playing.id) !== src)) {
+      stopCast();
+      return;
+    }
     if (!src) {
       var nothingMsg = "nothing is playing";
       core.osd("AirPlay: " + nothingMsg);
@@ -520,9 +561,7 @@ if (typeof iina !== "undefined") {
       state = { phase: "error", url: null, pct: 0, msg: "cannot determine IINA process id" };
       return;
     }
-    // Read here, in the menu/onMessage (main-thread) context, and capture it:
-    // the serve args are built inside resolveBinDir's callback, which runs
-    // from a utils.exec promise, and nothing IINA-facing is called from there.
+    // Capture player state on the main thread, before resolving the bin dir.
     var lanIP = lanIPOverride(preferences.get("lanIP"));
     var vrange = videoRangeHint(mpv.getString("video-params/gamma"));
     var duration = mpv.getNumber("duration") || 0;
@@ -538,7 +577,19 @@ if (typeof iina !== "undefined") {
     state = { phase: "starting", url: null, pct: 0, msg: null };
     // Muted mirror: keep mpv playing, silenced, instead of pausing. The page
     // will best-effort seek the TV to startPos once wireless playback begins.
-    mirror = newMirror(mpv.getNumber("time-pos") || 0, !!mpv.getFlag("mute"), !!mpv.getFlag("pause"));
+    if (!handoff) {
+      list.forEach(function (e) {
+        var path = normalizeSource(e.filename);
+        if (Number.isSafeInteger(e.id) && path && path.charAt(0) === "/") castQueue.set(e.id, path);
+      });
+      if (!queued(playing) || castQueue.get(playing.id) !== src) castQueue.clear();
+      // Never save our temporary mute in the resume file for each episode.
+      skippedMute = (mpv.getNative("watch-later-options") || []).indexOf("mute") !== -1;
+      if (skippedMute) mpv.command("change-list", ["watch-later-options", "remove", "mute"]);
+    }
+    castingId = queued(playing) ? playing.id : null;
+    var savedMute = handoff ? mirror.savedMute : !!mpv.getFlag("mute");
+    mirror = newMirror(mpv.getNumber("time-pos") || 0, savedMute, !!mpv.getFlag("pause"));
     mpv.set("mute", true);
 
     resolveBinDir(function (binDir, resolveErr) {
@@ -556,10 +607,16 @@ if (typeof iina !== "undefined") {
         "-parent", String(pid),
         "-duration", String(duration),
         "-vcodec", tracks.vcodec, "-acodec", tracks.acodec,
-        "-vdepth", String(vdepth), "-vheight", String(tracks.vheight),
         "-achannels", String(tracks.achannels),
         "-vmap", String(tracks.vmap), "-amap", String(tracks.amap),
       ];
+      // The installed v0.4.2 helper exits on unknown flags. If the version
+      // file can't be read, stick to the flags common to both builds.
+      var versions = "";
+      try { versions = file.read(binDir + "/VERSIONS") || ""; } catch (e) {}
+      if (/^helper_version=\S+/m.test(versions) && !/^helper_version=v0\.4\.2\s*$/m.test(versions)) {
+        serveArgs.push("-vdepth", String(vdepth), "-vheight", String(tracks.vheight));
+      }
       if (tracks.sub) {
         if (tracks.sub.path) serveArgs.push("-subpath", tracks.sub.path);
         else serveArgs.push("-smap", String(tracks.sub.smap));
@@ -606,8 +663,9 @@ if (typeof iina !== "undefined") {
 
   function stopCast() {
     endMirror();
-    castGen++; // invalidate any in-flight cast's callbacks
+    var gen = ++castGen; // invalidate any in-flight cast's callbacks
     resolveBinDir(function (binDir, resolveErr) {
+      if (gen !== castGen) return;
       if (resolveErr) { console.log("[stopCast] " + resolveErr); return; }
       utils.exec(binDir + "/airplay-helper", ["stop", "-out", utils.resolvePath("@tmp/hls")]);
     });
@@ -670,10 +728,17 @@ if (typeof iina !== "undefined") {
       reapMirror(); // a helper-initiated teardown may have left a stale mirror
                     // un-reaped; don't mpv.set against a dead stream.
       if (mirror === null || !tv || playerGone) return;
+      if (tv.cast !== undefined && tv.cast !== castGen) return;
+      // mpv can switch files just before the file-loaded notification arrives.
+      if (!tv.ended && castingId !== null &&
+          normalizeSource(mpv.getString("path")) !== castQueue.get(castingId)) return;
       var r = mirrorOnTvState(mirror, tv, mpv.getNumber("time-pos") || 0,
                               !!mpv.getFlag("pause"), Date.now());
       mirror = r.m;
-      if (r.teardown) { stopCast(); return; }
+      if (r.teardown) {
+        if (!waitingForNext()) stopCast();
+        return;
+      }
       if (r.setMpvPaused !== null) mpv.set("pause", r.setMpvPaused);
       if (r.setMpvPos !== null) mpv.set("time-pos", r.setMpvPos);
     });

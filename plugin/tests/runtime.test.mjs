@@ -23,6 +23,7 @@ function loadPlugin(opts = {}) {
   const stdouts = [];        // per-serve stdout callbacks, for scripting helper events
   const stderrs = [];        // per-serve stderr callbacks
   const logs = [];           // console.log lines
+  const watchLater = opts.watchLater || ["start", "mute"];
   let menuCallback = null;
   let loadedFile = null;
   let loads = 0;
@@ -44,7 +45,19 @@ function loadPlugin(opts = {}) {
       },
       getNumber: (k) => (mpvCalls.push(k), k === "pid" ? 4321 : k === "duration" ? 120
                        : k === "time-pos" ? (opts.timePos !== undefined ? opts.timePos : 42) : 0),
-      getNative: (k) => (mpvCalls.push(k), trackList),
+      getNative: (k) => {
+        mpvCalls.push(k);
+        if (k === "playlist") return opts.playlist || [];
+        if (k === "watch-later-options") return watchLater.slice();
+        return trackList;
+      },
+      command: (cmd, [key, action, value]) => {
+        mpvCalls.push(cmd);
+        assert.equal(cmd, "change-list");
+        assert.equal(key, "watch-later-options");
+        if (action === "remove") watchLater.splice(watchLater.indexOf(value), 1);
+        else if (action === "append") watchLater.push(value);
+      },
       getFlag: (k) => (mpvCalls.push(k), !!flags[k]),
       set: (k, v) => { mpvCalls.push(k); sets.push([k, v]); flags[k] = v; },
     },
@@ -81,7 +94,8 @@ function loadPlugin(opts = {}) {
       },
     },
     file: {
-      read: () => (opts.binDirLookup ? "" : "/plugins/dev.faruk.iina-airplay/bin"),
+      read: (path) => path.endsWith("/VERSIONS") ? (opts.versions ?? "helper_version=master\n") :
+        (opts.binDirLookup ? "" : "/plugins/dev.faruk.iina-airplay/bin"),
       write: () => {},
     },
     // Issue #33: preferences.get is synchronous in the JSContext and returns
@@ -99,7 +113,7 @@ function loadPlugin(opts = {}) {
 
   return {
     execs, posted, osd, logs,
-    flags, sets, mpvCalls,
+    flags, sets, mpvCalls, watchLater,
     fire: (name) => { assert.ok(events[name], `no event handler for "${name}"`); events[name](); },
     helperSays: (obj) => { assert.ok(stdouts.length, "no serve running"); stdouts.at(-1)(JSON.stringify(obj) + "\n"); },
     helperStderr: (chunk) => { assert.ok(stderrs.length, "no serve running"); stderrs.at(-1)(chunk); },
@@ -387,12 +401,149 @@ test("tvState.ended tears the cast down and restores mute", () => {
   assert.equal(p.state().phase, "idle");
 });
 
-test("loading a new file during a cast tears it down", () => {
+test("without a playlist snapshot, changing files stops casting", () => {
   const p = loadPlugin();
   p.clickMenu();
   p.fire("iina.file-loaded");
   assert.equal(stops(p).length, 1);
   assert.equal(p.flags.mute, false);
+});
+
+function queue(mute = false) {
+  const opts = { mute, playlist: [
+    { id: 10, filename: "/movies/a.mkv", playing: true },
+    { id: 11, filename: "file:///movies/b%20two.mkv" },
+    { id: 12, filename: "/movies/c.mkv" },
+  ] };
+  const p = loadPlugin(opts);
+  p.send("start");
+  function play(i, path) {
+    opts.playlist.forEach((e, j) => { e.playing = i === j; });
+    opts.path = path || opts.playlist[i].filename;
+    p.fire("iina.file-loaded");
+    p.send("getState");
+  }
+  return { p, opts, play };
+}
+
+const finished = { appliedSeq: 0, pos: 120, paused: true, wireless: true, ended: true };
+
+test("TV finishing first leaves the next queued video on the same cast until the last item", () => {
+  const { p, play } = queue();
+  const first = p.state().cast;
+  p.send("tvState", { ...finished, cast: first });
+  assert.equal(stops(p).length, 0);
+  play(1, "/movies/b two.mkv");
+  assert.equal(argAfter(serves(p)[1].args, "-source"), "/movies/b two.mkv");
+  assert.notEqual(p.state().cast, first);
+  assert.equal(p.flags.mute, true);
+  assert.deepEqual(p.watchLater, ["start"]);
+  play(2);
+  p.send("tvState", { ...finished, cast: first });
+  p.send("tvState", { ...finished, ended: false, cast: first });
+  assert.equal(stops(p).length, 0);
+  assert.equal(p.flags.pause, false);
+  assert.equal(p.loads(), 1);
+  p.send("tvState", { ...finished, cast: p.state().cast });
+  assert.equal(stops(p).length, 1);
+  assert.equal(p.flags.mute, false);
+  assert.deepEqual(p.watchLater, ["start", "mute"]);
+});
+
+test("manual jumps in either direction reuse the route and stop never restarts", () => {
+  const { p, play } = queue();
+  play(2); play(0);
+  assert.deepEqual(serves(p).map(e => argAfter(e.args, "-source")),
+    ["/movies/a.mkv", "/movies/c.mkv", "/movies/a.mkv"]);
+  assert.equal(stops(p).length, 0);
+  assert.ok(!p.sets.some(([k, v]) => k === "mute" && !v));
+  p.send("stop"); play(1);
+  assert.equal(serves(p).length, 3);
+  assert.equal(p.flags.mute, false);
+});
+
+test("a held EOF ends casting even with a queued item and preserves pre-cast mute", () => {
+  const { p, play } = queue(true);
+  play(1);
+  p.flags["eof-reached"] = true;
+  p.send("tvState", finished);
+  assert.equal(stops(p).length, 1);
+  assert.equal(p.flags.mute, true);
+  assert.deepEqual(p.watchLater, ["start", "mute"]);
+});
+
+test("a file appended before an allowed jump is not added to the snapshot", () => {
+  const { p, opts, play } = queue();
+  opts.playlist.push({ id: 13, filename: "/private.mkv" });
+  play(1); play(3);
+  assert.equal(serves(p).length, 2);
+  assert.equal(stops(p).length, 1);
+});
+
+test("the previous TV clock cannot seek or pause a newly loading item", () => {
+  const { p, opts, play } = queue();
+  opts.playlist[0].playing = false; opts.playlist[2].playing = true;
+  opts.path = opts.playlist[2].filename;
+  p.send("tvState", { ...finished, ended: false });
+  p.send("tvState", finished);
+  assert.equal(p.flags.pause, false);
+  assert.equal(p.flags["time-pos"], undefined);
+  assert.equal(stops(p).length, 0);
+  play(2);
+  assert.equal(serves(p).length, 2);
+});
+
+test("an unreadable version file falls back to common serve flags", () => {
+  const p = loadPlugin({ versions: "" });
+  p.clickMenu();
+  assert.ok(!serves(p)[0].args.includes("-vdepth"));
+  assert.ok(!serves(p)[0].args.includes("-vheight"));
+});
+
+for (const scenario of ["appended", "reopened", "changed filename", "wrong path", "new window"]) {
+  test(`never auto-cast outside the initial queue: ${scenario}`, () => {
+    const { p, opts, play } = queue();
+    if (scenario === "appended") opts.playlist.push({ id: 13, filename: "/private.mkv" });
+    if (scenario === "reopened") opts.playlist[1].id = 77;
+    if (scenario === "changed filename") opts.playlist[1].filename = "/private.mkv";
+    if (scenario === "new window") p.fire("iina.window-will-close");
+    play(scenario === "appended" ? 3 : 1, scenario === "wrong path" ? "/private.mkv" : null);
+    assert.equal(serves(p).length, 1);
+    assert.equal(stops(p).length, 1);
+    assert.equal(p.flags.mute, false);
+    assert.deepEqual(p.watchLater, ["start", "mute"]);
+  });
+}
+
+test("an unplayable queued item stops the previous helper and reports the cause", () => {
+  const tracks = baseTracks.slice();
+  const opts = { tracks, playlist: [{ id: 1, filename: "/movies/a.mkv", playing: true },
+    { id: 2, filename: "/movies/b.mkv" }] };
+  const p = loadPlugin(opts);
+  p.clickMenu();
+  tracks.length = 0;
+  opts.playlist[0].playing = false; opts.playlist[1].playing = true;
+  opts.path = "/movies/b.mkv";
+  p.fire("iina.file-loaded"); p.send("getState");
+  assert.equal(p.state().phase, "error");
+  assert.equal(stops(p).length, 1);
+  assert.equal(p.flags.mute, false);
+});
+
+test("a helper failure before file-loaded cannot restart the session", () => {
+  const { p, play } = queue();
+  p.helperSays({ event: "error", msg: "no video" }); play(1);
+  assert.equal(serves(p).length, 1);
+  assert.equal(p.state().msg, "no video");
+  assert.equal(p.flags.mute, false);
+});
+
+test("v0.4.2 helper gets only the flags it supports; custom resume exclusions survive", () => {
+  const p = loadPlugin({ versions: "helper_version=v0.4.2\nffmpeg_version=9.0.1\n", watchLater: ["start"] });
+  p.clickMenu(); p.send("stop");
+  assert.ok(!serves(p)[0].args.includes("-vdepth"));
+  assert.ok(!serves(p)[0].args.includes("-vheight"));
+  assert.deepEqual(p.watchLater, ["start"]);
 });
 
 test("file-loaded without a cast is a no-op", () => {
